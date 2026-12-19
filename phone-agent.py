@@ -1,60 +1,113 @@
 #!/usr/bin/env python3
-import asyncio,base64,ipaddress,json,os,socket,aiohttp
-URL=os.environ.get("GATEWAY_URL","").rstrip("/")
-TOKEN=os.environ.get("PHONE_TOKEN","")
-def public(ip): return ipaddress.ip_address(ip).is_global
-async def connect_public(host,port):
- infos=await asyncio.get_running_loop().getaddrinfo(host,port,type=socket.SOCK_STREAM)
- last=None
- for family,kind,proto,_,addr in infos:
-  if not public(addr[0]): continue
-  sock=socket.socket(family,kind,proto);sock.setblocking(False)
-  try:
-   await asyncio.get_running_loop().sock_connect(sock,addr)
-   return await asyncio.open_connection(sock=sock)
-  except Exception as e: last=e;sock.close()
- raise last or OSError("No public destination address")
-async def session():
- timeout=aiohttp.ClientTimeout(total=None,sock_connect=30,sock_read=None)
- async with aiohttp.ClientSession(timeout=timeout) as s:
-  async with s.ws_connect(URL+"/agent",headers={"Authorization":"Bearer "+TOKEN},heartbeat=20,max_msg_size=1024*1024) as ws:
-   print("Phone connected to gateway")
-   writers={}; readers={}
-   async def pump(i,r):
+import asyncio
+import base64
+import ipaddress
+import json
+import os
+import socket
+import aiohttp
+from yarl import URL as YarlURL
+
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "").rstrip("/")
+PHONE_TOKEN = os.environ.get("PHONE_TOKEN", "")
+MAX_BODY = 8 * 1024 * 1024
+ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+BLOCKED_REQUEST_HEADERS = {"host", "content-length", "connection", "transfer-encoding", "proxy-authorization"}
+
+async def validate_public_url(raw_url):
+    url = YarlURL(raw_url)
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError("Only http/https URLs are allowed")
+    host = url.host
     try:
-     while True:
-      b=await r.read(16384)
-      if not b: break
-      await ws.send_json({"type":"DATA","id":i,"data":base64.b64encode(b).decode()})
-    except (Exception,asyncio.CancelledError): pass
-    finally:
-     await ws.send_json({"type":"CLOSE","id":i})
-   async for msg in ws:
-    if msg.type==aiohttp.WSMsgType.TEXT:
-     try: m=json.loads(msg.data)
-     except ValueError: continue
-     i=m.get("id");typ=m.get("type")
-     if typ=="OPEN":
-      try:
-       r,w=await connect_public(m["host"],int(m["port"]));writers[i]=w
-       readers[i]=asyncio.create_task(pump(i,r))
-       await ws.send_json({"type":"OPEN_OK","id":i})
-      except Exception as e:
-       print("Destination connection refused:",e);await ws.send_json({"type":"OPEN_ERROR","id":i})
-     elif typ=="DATA" and i in writers:
-      try: writers[i].write(base64.b64decode(m["data"]));await writers[i].drain()
-      except Exception: writers[i].close()
-     elif typ=="CLOSE":
-      w=writers.pop(i,None)
-      if w:w.close()
-      t=readers.pop(i,None)
-      if t:t.cancel()
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise ValueError("Private or non-public destination blocked")
+        return str(url)
+    except ValueError as exc:
+        if "blocked" in str(exc):
+            raise
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, url.port or (443 if url.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError("Host did not resolve")
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0]).is_global:
+            raise ValueError("Private or non-public destination blocked")
+    return str(url)
+
+async def do_fetch(session, msg):
+    status, headers, body = 502, {}, b""
+    try:
+        url = await validate_public_url(msg["url"])
+        method = str(msg.get("method", "GET")).upper()
+        if method not in ALLOWED_METHODS:
+            raise ValueError("Unsupported method")
+        supplied = msg.get("headers") or {}
+        if not isinstance(supplied, dict):
+            raise ValueError("headers must be an object")
+        headers = {str(k): str(v) for k, v in supplied.items()
+                   if str(k).lower() not in BLOCKED_REQUEST_HEADERS}
+        raw_body = base64.b64decode(msg.get("body", ""), validate=True)
+        if len(raw_body) > MAX_BODY:
+            raise ValueError("Request body too large")
+        async with session.request(method, url, headers=headers,
+                                   data=raw_body if raw_body else None,
+                                   allow_redirects=False) as response:
+            body = await response.content.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                raise ValueError("Upstream response too large")
+            status = response.status
+            content_type = response.headers.get("Content-Type")
+            out_headers = {"content-type": content_type} if content_type else {}
+            return status, out_headers, body
+    except Exception as exc:
+        print("Fetch failed:", str(exc))
+        return 502, {"content-type": "application/json"}, json.dumps(
+            {"error": str(exc)[:300]}).encode()
+
+async def session():
+    timeout = aiohttp.ClientTimeout(total=60, sock_connect=25)
+    connector = aiohttp.TCPConnector(limit=30, ttl_dns_cache=0)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector,
+                                     auto_decompress=True) as client:
+        async with client.ws_connect(
+            GATEWAY_URL + "/agent",
+            headers={"Authorization": "Bearer " + PHONE_TOKEN},
+            heartbeat=20, max_msg_size=12 * 1024 * 1024
+        ) as ws:
+            print("Phone connected to gateway; waiting for fetch requests")
+            async for frame in ws:
+                if frame.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                try:
+                    msg = json.loads(frame.data)
+                except ValueError:
+                    continue
+                if msg.get("type") != "FETCH":
+                    continue
+                status, headers, body = await do_fetch(client, msg)
+                await ws.send_json({
+                    "type": "FETCH_RESULT",
+                    "id": msg.get("id", ""),
+                    "status": status,
+                    "headers": headers,
+                    "body": base64.b64encode(body).decode("ascii")
+                })
+
 async def main():
- if not URL.startswith("wss://"): raise SystemExit("GATEWAY_URL must use wss://")
- if not TOKEN: raise SystemExit("Set PHONE_TOKEN")
- while True:
-  try: await session()
-  except asyncio.CancelledError: raise
-  except Exception as e: print("Disconnected:",e,"; retrying in 5s")
-  await asyncio.sleep(5)
-if __name__=="__main__": asyncio.run(main())
+    if not GATEWAY_URL.startswith("wss://"):
+        raise SystemExit("GATEWAY_URL must use wss://")
+    if not PHONE_TOKEN:
+        raise SystemExit("Set PHONE_TOKEN")
+    while True:
+        try:
+            await session()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print("Disconnected:", str(exc), "; retrying in 5 seconds")
+        await asyncio.sleep(5)
+
+if __name__ == "__main__":
+    asyncio.run(main())
